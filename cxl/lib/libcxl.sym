@@ -335,4 +335,10 @@ global:
 	cxl_memdev_is_dynamic_ram_1_shareable;
 	cxl_memdev_is_dynamic_ram_1_read_only;
 	cxl_decoder_create_dynamic_ram_region;
+	cxl_extent_get_first;
+	cxl_extent_get_next;
+	cxl_extent_get_offset;
+	cxl_extent_get_length;
+	cxl_extent_get_uuid;
+	cxl_extent_get_shared_extent_seq;
 } LIBCXL_13;
