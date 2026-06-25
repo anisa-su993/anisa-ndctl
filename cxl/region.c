@@ -368,7 +368,8 @@ static int parse_create_options(struct cxl_ctx *ctx, int count,
 
 	if (param.type) {
 		p->mode = cxl_decoder_mode_from_ident(param.type);
-		if (p->mode == CXL_DECODER_MODE_RAM && param.uuid) {
+		if ((p->mode == CXL_DECODER_MODE_RAM ||
+		     p->mode == CXL_DECODER_MODE_DYNAMIC_RAM) && param.uuid) {
 			log_err(&rl,
 				"can't set UUID for ram / volatile regions");
 			goto err;
@@ -485,6 +486,9 @@ static void collect_minsize(struct cxl_ctx *ctx, struct parsed_params *p)
 		case CXL_DECODER_MODE_PMEM:
 			size = cxl_memdev_get_pmem_size(memdev);
 			break;
+		case CXL_DECODER_MODE_DYNAMIC_RAM:
+			size = cxl_memdev_get_dynamic_ram_1_size(memdev);
+			break;
 		default:
 			/* Shouldn't ever get here */ ;
 		}
@@ -516,8 +520,10 @@ static int create_region_validate_qos_class(struct parsed_params *p)
 
 		if (p->mode == CXL_DECODER_MODE_RAM)
 			qos_class = cxl_memdev_get_ram_qos_class(memdev);
-		else
+		else if (p->mode == CXL_DECODER_MODE_PMEM)
 			qos_class = cxl_memdev_get_pmem_qos_class(memdev);
+		else
+			qos_class = cxl_memdev_get_dynamic_ram_1_qos_class(memdev);
 
 		/* No qos_class entries. Possibly no kernel support */
 		if (qos_class == CXL_QOS_CLASS_NONE)
@@ -556,6 +562,12 @@ static int validate_decoder(struct cxl_decoder *decoder,
 			return -EINVAL;
 		}
 		break;
+	case CXL_DECODER_MODE_DYNAMIC_RAM:
+		if (!cxl_decoder_is_dynamic_ram_capable(decoder)) {
+			log_err(&rl, "%s is not dynamic_ram capable\n", devname);
+			return -EINVAL;
+		}
+		break;
 	default:
 		log_err(&rl, "unknown type: %s\n", param.type);
 		return -EINVAL;
@@ -577,9 +589,11 @@ static void set_type_from_decoder(struct cxl_ctx *ctx, struct parsed_params *p)
 		return;
 
 	/*
-	 * default to pmem if both types are set, otherwise the single
+	 * default to pmem if all types are set, otherwise the single
 	 * capability dominates.
 	 */
+	if (cxl_decoder_is_dynamic_ram_capable(p->root_decoder))
+		p->mode = CXL_DECODER_MODE_DYNAMIC_RAM;
 	if (cxl_decoder_is_volatile_capable(p->root_decoder))
 		p->mode = CXL_DECODER_MODE_RAM;
 	if (cxl_decoder_is_pmem_capable(p->root_decoder))
@@ -793,6 +807,38 @@ static int create_region(struct cxl_ctx *ctx, int *count,
 		}
 	} else if (p->mode == CXL_DECODER_MODE_RAM) {
 		region = cxl_decoder_create_ram_region(p->root_decoder);
+		if (!region) {
+			log_err(&rl, "failed to create region under %s\n",
+				param.root_decoder);
+			return -ENXIO;
+		}
+	} else if (p->mode == CXL_DECODER_MODE_DYNAMIC_RAM) {
+		bool shareable = false, read_only = false;
+
+		/*
+		 * A DC region is created for one kind of partition (shared
+		 * and/or read-only); every target must carry that kind.
+		 */
+		for (i = 0; i < p->ways; i++) {
+			struct json_object *jobj =
+				json_object_array_get_idx(p->memdevs, i);
+			struct cxl_memdev *memdev = json_object_get_userdata(jobj);
+			bool s = cxl_memdev_is_dynamic_ram_1_shareable(memdev);
+			bool r = cxl_memdev_is_dynamic_ram_1_read_only(memdev);
+
+			if (i == 0) {
+				shareable = s;
+				read_only = r;
+			} else if (s != shareable || r != read_only) {
+				log_err(&rl, "%s: dynamic_ram_1 partition kind differs from the first target\n",
+					cxl_memdev_get_devname(memdev));
+				return -EINVAL;
+			}
+		}
+
+		region = cxl_decoder_create_dynamic_ram_region(p->root_decoder,
+							       shareable,
+							       read_only);
 		if (!region) {
 			log_err(&rl, "failed to create region under %s\n",
 				param.root_decoder);

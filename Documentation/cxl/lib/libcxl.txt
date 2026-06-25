@@ -74,6 +74,9 @@ int cxl_memdev_get_major(struct cxl_memdev *memdev);
 int cxl_memdev_get_minor(struct cxl_memdev *memdev);
 unsigned long long cxl_memdev_get_pmem_size(struct cxl_memdev *memdev);
 unsigned long long cxl_memdev_get_ram_size(struct cxl_memdev *memdev);
+unsigned long long cxl_memdev_get_dynamic_ram_1_size(struct cxl_memdev *memdev);
+bool cxl_memdev_is_dynamic_ram_1_shareable(struct cxl_memdev *memdev);
+bool cxl_memdev_is_dynamic_ram_1_read_only(struct cxl_memdev *memdev);
 const char *cxl_memdev_get_firmware_version(struct cxl_memdev *memdev);
 size_t cxl_memdev_get_label_size(struct cxl_memdev *memdev);
 int cxl_memdev_nvdimm_bridge_active(struct cxl_memdev *memdev);
@@ -95,7 +98,11 @@ cxl_memdev_get_{major,minor}().
 
 The 'pmem_size' and 'ram_size' attributes return the current
 provisioning of DPA (Device Physical Address / local capacity) in the
-device.
+device.  cxl_memdev_get_dynamic_ram_1_size() returns the size of the
+Dynamic Capacity partition, read from the memdev's 'dynamic_ram_1/size'
+attribute.  cxl_memdev_is_dynamic_ram_1_{shareable,read_only}() report
+the properties of the Dynamic Capacity partition, which select the kind
+of DC region its decoders can join.
 
 cxl_memdev_get_numa_node() returns the affinitized CPU node number if
 available or -1 otherwise.
@@ -453,6 +460,7 @@ enum cxl_decoder_mode {
 	CXL_DECODER_MODE_MIXED,
 	CXL_DECODER_MODE_PMEM,
 	CXL_DECODER_MODE_RAM,
+	CXL_DECODER_MODE_DYNAMIC_RAM,
 };
 enum cxl_decoder_mode cxl_decoder_get_mode(struct cxl_decoder *decoder);
 int cxl_decoder_set_mode(struct cxl_decoder *decoder, enum cxl_decoder_mode mode);

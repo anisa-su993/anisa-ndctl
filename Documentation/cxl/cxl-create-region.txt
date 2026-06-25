@@ -75,8 +75,10 @@ include::bus-option.txt[]
 
 -t::
 --type=::
-	Specify the region type - 'pmem' or 'ram'. Default to root decoder
-	capability, and if that is ambiguous, default to 'pmem'.
+	Specify the region type - 'pmem', 'ram' or 'dynamic_ram'. Default to
+	root decoder capability, and if that is ambiguous, default to 'pmem'.
+	A 'dynamic_ram' region takes the shareable and read-only properties
+	of its targets' dynamic_ram_1 partition, which must all agree.
 
 -U::
 --uuid=::
