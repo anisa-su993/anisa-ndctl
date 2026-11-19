@@ -1263,7 +1263,72 @@ cxl_mapping_get_next(struct cxl_memdev_mapping *mapping)
 	return list_next(&region->mappings, mapping, list);
 }
 
-/* Read the extentX.Y entries of one tag_groupX.Y or untagged directory */
+/* Read one extentX.Y directory; @uuid is the tag of its allocation */
+static void cxl_extents_add_extent(struct cxl_region *region,
+				   const char *extent_path, const char *name,
+				   const uuid_t uuid)
+{
+	const char *devname = cxl_region_get_devname(region);
+	struct cxl_ctx *ctx = cxl_region_get_ctx(region);
+	char buf[SYSFS_ATTR_SIZE];
+	struct cxl_region_extent *extent;
+	u64 offset, length;
+	char *path;
+
+	path = calloc(1, strlen(extent_path) + 32);
+	if (!path) {
+		err(ctx, "%s: allocation failure\n", devname);
+		return;
+	}
+
+	sprintf(path, "%s/offset", extent_path);
+	if (sysfs_read_attr(ctx, path, buf) < 0) {
+		err(ctx, "%s: failed to read %s/offset\n", devname, name);
+		goto out;
+	}
+
+	offset = strtoull(buf, NULL, 0);
+	if (offset == ULLONG_MAX) {
+		err(ctx, "%s %s: failed to read offset\n", devname, name);
+		goto out;
+	}
+
+	sprintf(path, "%s/length", extent_path);
+	if (sysfs_read_attr(ctx, path, buf) < 0) {
+		err(ctx, "%s: failed to read %s/length\n", devname, name);
+		goto out;
+	}
+
+	length = strtoull(buf, NULL, 0);
+	if (length == ULLONG_MAX) {
+		err(ctx, "%s %s: failed to read length\n", devname, name);
+		goto out;
+	}
+
+	extent = calloc(1, sizeof(*extent));
+	if (!extent) {
+		err(ctx, "%s %s: allocation failure\n", devname, name);
+		goto out;
+	}
+	uuid_copy(extent->uuid, uuid);
+	extent->region = region;
+	extent->offset = offset;
+	extent->length = length;
+
+	/* Only extents of a shareable partition carry a sequence */
+	extent->shared_extent_seq = -1;
+	sprintf(path, "%s/shared_extent_seq", extent_path);
+	if (sysfs_read_attr(ctx, path, buf) == 0)
+		extent->shared_extent_seq = strtol(buf, NULL, 0);
+
+	list_node_init(&extent->list);
+	list_add(&region->extents, &extent->list);
+	dbg(ctx, "%s added %s\n", devname, name);
+out:
+	free(path);
+}
+
+/* Read the extentX.Y entries of one tag_groupX.Y directory */
 static void cxl_extents_add_group(struct cxl_region *region,
 				  const char *group_path)
 {
@@ -1281,7 +1346,7 @@ static void cxl_extents_add_group(struct cxl_region *region,
 		return;
 	}
 
-	/* The directory's uuid is the tag of every extent in it */
+	/* The group's uuid is the tag of every extent in it */
 	sprintf(extent_path, "%s/uuid", group_path);
 	if (sysfs_read_attr(ctx, extent_path, buf) < 0 ||
 	    uuid_parse(buf, uuid) < 0) {
@@ -1299,62 +1364,13 @@ static void cxl_extents_add_group(struct cxl_region *region,
 	}
 
 	while ((de = readdir(dir)) != NULL) {
-		struct cxl_region_extent *extent;
-		u64 offset, length;
 		int id, region_id;
 
 		if (sscanf(de->d_name, "extent%d.%d", &region_id, &id) != 2)
 			continue;
 
-		sprintf(extent_path, "%s/%s/offset", group_path, de->d_name);
-		if (sysfs_read_attr(ctx, extent_path, buf) < 0) {
-			err(ctx, "%s: failed to read %s/offset\n",
-			    devname, de->d_name);
-			continue;
-		}
-
-		offset = strtoull(buf, NULL, 0);
-		if (offset == ULLONG_MAX) {
-			err(ctx, "%s %s: failed to read offset\n",
-			    devname, de->d_name);
-			continue;
-		}
-
-		sprintf(extent_path, "%s/%s/length", group_path, de->d_name);
-		if (sysfs_read_attr(ctx, extent_path, buf) < 0) {
-			err(ctx, "%s: failed to read %s/length\n",
-			    devname, de->d_name);
-			continue;
-		}
-
-		length = strtoull(buf, NULL, 0);
-		if (length == ULLONG_MAX) {
-			err(ctx, "%s %s: failed to read length\n",
-			    devname, de->d_name);
-			continue;
-		}
-
-		extent = calloc(1, sizeof(*extent));
-		if (!extent) {
-			err(ctx, "%s %s: allocation failure\n",
-			    devname, de->d_name);
-			continue;
-		}
-		uuid_copy(extent->uuid, uuid);
-		extent->region = region;
-		extent->offset = offset;
-		extent->length = length;
-
-		/* Only extents of a shareable partition carry a sequence */
-		extent->shared_extent_seq = -1;
-		sprintf(extent_path, "%s/%s/shared_extent_seq", group_path,
-			de->d_name);
-		if (sysfs_read_attr(ctx, extent_path, buf) == 0)
-			extent->shared_extent_seq = strtol(buf, NULL, 0);
-
-		list_node_init(&extent->list);
-		list_add(&region->extents, &extent->list);
-		dbg(ctx, "%s added %s\n", devname, de->d_name);
+		sprintf(extent_path, "%s/%s", group_path, de->d_name);
+		cxl_extents_add_extent(region, extent_path, de->d_name, uuid);
 	}
 	free(extent_path);
 	closedir(dir);
@@ -1364,7 +1380,7 @@ static void cxl_extents_init(struct cxl_region *region)
 {
 	const char *devname = cxl_region_get_devname(region);
 	struct cxl_ctx *ctx = cxl_region_get_ctx(region);
-	char *group_path, *dax_region_path;
+	char *child_path, *dax_region_path;
 	struct dirent *de;
 	DIR *dir;
 
@@ -1378,8 +1394,8 @@ static void cxl_extents_init(struct cxl_region *region)
 		return;
 	}
 
-	group_path = calloc(1, strlen(region->dev_path) + 100);
-	if (!group_path) {
+	child_path = calloc(1, strlen(region->dev_path) + 100);
+	if (!child_path) {
 		err(ctx, "%s: allocation failure\n", devname);
 		free(dax_region_path);
 		return;
@@ -1391,23 +1407,31 @@ static void cxl_extents_init(struct cxl_region *region)
 	if (!dir) {
 		err(ctx, "no extents found (%s): %s\n",
 			strerror(errno), dax_region_path);
-		free(group_path);
+		free(child_path);
 		free(dax_region_path);
 		return;
 	}
 
-	/* Extents sit under their allocation: tag_groupX.Y, or untagged */
+	/*
+	 * Tagged extents sit under their tag_groupX.Y; untagged extents are
+	 * extentX.Y children of the dax_region itself.
+	 */
 	while ((de = readdir(dir)) != NULL) {
 		int id, region_id;
 
-		if (strcmp(de->d_name, "untagged") &&
-		    sscanf(de->d_name, "tag_group%d.%d", &region_id, &id) != 2)
-			continue;
+		sprintf(child_path, "%s/%s", dax_region_path, de->d_name);
+		if (sscanf(de->d_name, "tag_group%d.%d", &region_id, &id) == 2) {
+			cxl_extents_add_group(region, child_path);
+		} else if (sscanf(de->d_name, "extent%d.%d",
+				  &region_id, &id) == 2) {
+			uuid_t null_uuid;
 
-		sprintf(group_path, "%s/%s", dax_region_path, de->d_name);
-		cxl_extents_add_group(region, group_path);
+			uuid_clear(null_uuid);
+			cxl_extents_add_extent(region, child_path, de->d_name,
+					       null_uuid);
+		}
 	}
-	free(group_path);
+	free(child_path);
 	free(dax_region_path);
 	closedir(dir);
 }
