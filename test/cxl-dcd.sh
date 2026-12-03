@@ -1338,6 +1338,27 @@ test_alignment_rejection()
 	check_not_region ${region}
 }
 
+# A forced removal whose record is lost to a DC event log overflow is only
+# seen when the host reads the extent list again (CXL r4.0 9.13.3).  The mock
+# drops an accepted extent with no record and reports the overflow.
+test_log_overflow()
+{
+	echo ""
+	echo "Test: DC event log overflow re-reads the extent list"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
+
+	echo ${pre_ext_dpa} > "${dev_path}/${device}/dc_lose_extent"
+	check_extent_cnt ${region} 0
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
 test_event_reporting()
 {
 	# Test event reporting
@@ -1471,6 +1492,7 @@ test_shared_group_all_or_nothing
 test_two_regions
 test_more_bit
 test_driver_reload
+test_log_overflow
 test_event_reporting
 
 modprobe -r cxl_test
