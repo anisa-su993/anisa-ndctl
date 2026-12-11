@@ -1317,7 +1317,7 @@ static void cxl_extents_add_extent(struct cxl_region *region,
 
 	/* Only extents of a shareable partition carry a sequence */
 	extent->shared_extent_seq = -1;
-	sprintf(path, "%s/shared_extent_seq", extent_path);
+	sprintf(path, "%s/shared_extn_seq", extent_path);
 	if (sysfs_read_attr(ctx, path, buf) == 0)
 		extent->shared_extent_seq = strtol(buf, NULL, 0);
 
