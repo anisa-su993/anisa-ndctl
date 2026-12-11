@@ -181,6 +181,7 @@ cxl_mbox_sh = find_program('cxl-mbox.sh')
 cxl_kunit = find_program('cxl-kunit.sh')
 cxl_region_finer_gran = find_program('cxl-region-finer-gran.sh')
 cxl_back_invalidate = find_program('cxl-back-invalidate.sh')
+cxl_dcd = find_program('cxl-dcd.sh')
 
 tests = [
   [ 'libndctl',               libndctl,		  'ndctl' ],
@@ -222,6 +223,7 @@ tests = [
   [ 'cxl-kunit.sh',           cxl_kunit,          'cxl'   ],
   [ 'cxl-region-finer-gran.sh', cxl_region_finer_gran, 'cxl' ],
   [ 'cxl-back-invalidate.sh', cxl_back_invalidate, 'cxl'   ],
+  [ 'cxl-dcd.sh',             cxl_dcd,            'cxl'   ],
 ]
 
 if get_option('destructive').enabled()
