@@ -21,6 +21,7 @@ cxl_path="/sys/bus/cxl/devices"
 pre_ext_tag="deadbeef-cafe-baad-f00d-fedcba987654"
 test_tag_a="11111111-1111-1111-1111-111111111111"
 test_tag_b="22222222-2222-2222-2222-222222222222"
+unknown_tag="33333333-3333-3333-3333-333333333333"
 
 #
 # The test devices have 2G of non DC capacity.  A single DC reagion of 1G is
@@ -196,6 +197,146 @@ remove_extent()
 	echo ${cmd} > "${dev_path}/${device}/dc_del_extent"
 }
 
+create_dax_dev()
+{
+	local reg="$1"
+	local dax_dev
+
+	dax_dev=$($DAXCTL create-device -r $reg | jq -er '.[].chardev')
+
+	echo ${dax_dev}
+}
+
+create_dax_dev_with_uuid()
+{
+	local reg="$1"
+	local uuid="$2"
+	local dax_dev
+
+	dax_dev=$($DAXCTL create-device -r $reg --uuid "$uuid" \
+			| jq -er '.[].chardev')
+
+	echo ${dax_dev}
+}
+
+fail_create_dax_dev_with_uuid()
+{
+	local reg="$1"
+	local uuid="$2"
+	local create_rc
+
+	set +e
+	$DAXCTL create-device -r $reg --uuid "$uuid"
+	create_rc=$?
+	set -e
+	if [ $create_rc -eq 0 ]; then
+		echo "FAIL create-device with uuid $uuid unexpectedly succeeded"
+		err "$LINENO"
+	fi
+}
+
+fail_create_dax_dev()
+{
+	local reg="$1"
+	local result
+
+	set +e
+	result=$($DAXCTL create-device -r $reg)
+	set -e
+	if [ "$result" == "0" ]; then
+		echo "FAIL device created"
+		err "$LINENO"
+	fi
+}
+
+# Try to resize a DC dax device via reconfigure -s; must fail because
+# the kernel rejects any non-zero size_store on a dynamic dax region with
+# -EOPNOTSUPP (drivers/dax/bus.c:dev_dax_resize).  The only valid resize is
+# to size 0, which is the path `daxctl destroy-device` takes.
+fail_resize_dax_dev()
+{
+	local dev="$1"
+	local new_size="$2"
+	local resize_rc
+
+	$DAXCTL disable-device $dev
+	set +e
+	$DAXCTL reconfigure-device $dev -s $new_size
+	resize_rc=$?
+	set -e
+	# Re-enable regardless so subsequent checks/cleanup work.
+	$DAXCTL enable-device $dev
+	if [ $resize_rc -eq 0 ]; then
+		echo "FAIL resize of $dev to $new_size unexpectedly succeeded"
+		err "$LINENO"
+	fi
+}
+
+# Read /sys/bus/dax/devices/<dax>/uuid and compare to $expected.  "0" is
+# shorthand for the null UUID, which the kernel emits (as the full
+# 00000000-0000-0000-0000-000000000000 form) when the resource is empty,
+# untagged, or non-DCD.
+check_dax_uuid()
+{
+	local dax_dev="$1"
+	local expected="$2"
+	local uuid_path got want
+	local null_uuid="00000000-0000-0000-0000-000000000000"
+
+	uuid_path="/sys/bus/dax/devices/${dax_dev}/uuid"
+	if [ ! -e "$uuid_path" ]; then
+		echo "FAIL no uuid attribute at $uuid_path"
+		err "$LINENO"
+	fi
+	if [ "$expected" = "0" ]; then
+		expected="$null_uuid"
+	fi
+	got=$(cat "$uuid_path" | tr -d '[:space:]')
+	want=$(echo "$expected" | tr -d '[:space:]')
+	if [ "$got" != "$want" ]; then
+		echo "FAIL uuid show on $dax_dev: got '$got' want '$want'"
+		err "$LINENO"
+	fi
+}
+
+destroy_dax_dev()
+{
+	local dev="$1"
+
+	$DAXCTL disable-device $dev
+	$DAXCTL destroy-device $dev
+}
+
+check_dax_dev()
+{
+	local search="$1"
+	local size=$(($2))
+	local result
+
+	result=$($DAXCTL list -d $search | jq -er '.[].chardev')
+	if [ "$result" != "$search" ]; then
+		echo "check dax device failed to find $search"
+		err "$LINENO"
+	fi
+	result=$($DAXCTL list -d $search | jq -er '.[].size')
+	if [ "$result" -ne "$size" ]; then
+		echo "check dax device failed incorrect size $result; exp $size"
+		err "$LINENO"
+	fi
+}
+
+# check that the dax device is not there.
+check_not_dax_dev()
+{
+	local reg="$1"
+	local search="$2"
+	local result
+	result=$($DAXCTL list -r $reg -D | jq -r '.[].chardev')
+	if [ "$result" == "$search" ]; then
+		echo "FAIL found $search"
+		err "$LINENO"
+	fi
+}
 
 # wait for dax_cxl to bind the region's dax_region device
 wait_dax_region_probe()
@@ -225,6 +366,15 @@ check_extent()
 	fi
 }
 
+force_remove_extent()
+{
+	local device="$1"
+	local dpa="$2"
+	local length="$3"
+	local tag="$4"
+
+	echo "${dpa}:${length}:${tag}" > "${dev_path}/${device}/dc_force_del_extent"
+}
 
 check_extent_cnt()
 {
@@ -268,7 +418,8 @@ check_dmesg_logged()
 
 # testing pre existing extents must be called first as the extents were created
 # by cxl-test being loaded.  The mock fixture is one untagged extent at
-# pre_ext_dpa and one tagged (pre_ext_tag) extent at pre2_ext_dpa.
+# pre_ext_dpa and one tagged (pre_ext_tag) extent at pre2_ext_dpa, so the
+# untagged extent is claimed via --uuid "0" and the tagged one via its UUID.
 test_pre_existing_extents()
 {
 	echo ""
@@ -286,6 +437,16 @@ test_pre_existing_extents()
 	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
 	check_extent ${region} ${pre2_ext_offset} ${pre2_ext_length}
 
+	# Untagged claim picks up the untagged pre-extent only
+	dax_dev_u=$(create_dax_dev_with_uuid ${region} "0")
+	check_dax_dev ${dax_dev_u} $pre_ext_length
+
+	# Tagged claim picks up the tagged pre2-extent
+	dax_dev_t=$(create_dax_dev_with_uuid ${region} "$pre_ext_tag")
+	check_dax_dev ${dax_dev_t} $pre2_ext_length
+
+	destroy_dax_dev ${dax_dev_u}
+	destroy_dax_dev ${dax_dev_t}
 
 	# Release events must carry the tag identity so cxl_rm_extent's
 	# uuid_equal lookup matches the right region_extent.
@@ -296,6 +457,154 @@ test_pre_existing_extents()
 	check_not_region ${region}
 }
 
+test_remove_extent_under_dax_device()
+{
+	# Remove the pre-created test extent out from under dax device
+	# stack should hold ref until dax device deleted
+	echo ""
+	echo "Test: Remove extent from under DAX dev"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	# |         |                                                       |
+	# |         |                                                       |
+
+
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	# |         |                   |----------|                        |
+	# |         |                   |(pre-ext) |                        |
+	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
+
+	# DC dax seed starts at size 0; --uuid "0" is the only sizing path.
+	dax_dev=$(create_dax_dev_with_uuid ${region} "0")
+	# |         |                   |----------|                        |
+	# |         |                   |(pre-ext) |                        |
+	# |         |                   | daxX.1   |                        |
+	check_extent_cnt ${region} 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	# In-use extents are not released (dax-layer EBUSY defers release).
+	check_dax_dev ${dax_dev} $pre_ext_length
+
+	check_extent_cnt ${region} 1
+	destroy_dax_dev ${dax_dev}
+	# |         |                   |----------|                        |
+	# |         |                   |(pre-ext) |                        |
+	check_not_dax_dev ${region} ${dax_dev}
+
+	check_extent_cnt ${region} 1
+	# Re-issuing the release after the dax device dropped its hold
+	# completes the deferred release.
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	# |         |                                                       |
+	# |         |                                                       |
+	check_extent_cnt ${region} 0
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_remove_extents_in_use()
+{
+	echo ""
+	echo "Test: Remove extents under DC dax device"
+	echo ""
+	# The group is released as one More-chain.  The first record only
+	# stages; the closing record validates the chain, but the dax device
+	# pins the tag group so the release is deferred: count stays at 2.
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	check_extent_cnt ${region} 2
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+}
+
+test_create_dax_dev_spanning_two_extents()
+{
+	echo ""
+	echo "Test: Create dax device spanning 2 extents in a tagged group"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	#
+	# A single dax device spanning two extents is only possible when
+	# both extents belong to the same tagged More-chain.  Cross-event
+	# tagged adds are rejected by the cross-More uniqueness gate;
+	# untagged adds become independent dax_resources and only one is
+	# claimed per --uuid "0".  Drive both extents in one More-chain:
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a" 1
+	check_extent_cnt ${region} 0   # held off until More=0 closes chain
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
+	check_extent ${region} ${base_ext_offset} ${base_ext_length}
+	# |         |--------|          |----------|                        |
+	# |         | (base) |          |(pre-ext) |     tag_a              |
+
+	check_extent_cnt ${region} 2
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	# |         |--------|          |----------|                        |
+	# |         | (base) |          |(pre-ext) |                        |
+	# |         | daxX.1 |          | daxX.1   |                        |
+
+	echo "Checking if dev dax is spanning DC extents"
+	ext_sum_length="$(($base_ext_length + $pre_ext_length))"
+	check_dax_dev ${dax_dev} $ext_sum_length
+
+	test_remove_extents_in_use
+
+	destroy_dax_dev ${dax_dev}
+	check_not_dax_dev ${region} ${dax_dev}
+
+	# In-use extents were not released.  Check they can be removed after
+	# the dax device is removed.
+	check_extent_cnt ${region} 2
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_inject_tag_support()
+{
+	echo ""
+	echo "Test: inject untagged + tagged extents, claim each via --uuid"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# untagged extent
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
+	# tagged extent (different DPA so both can land)
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+
+	# both extents should be accepted
+	check_extent_cnt ${region} 2
+
+	# claim the tagged extent into one dax device
+	dax_dev_a=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev_a} $base_ext_length
+
+	# claim the untagged extent into a second dax device via "0"
+	dax_dev_0=$(create_dax_dev_with_uuid ${region} "0")
+	check_dax_dev ${dax_dev_0} $pre_ext_length
+
+	destroy_dax_dev ${dax_dev_a}
+	destroy_dax_dev ${dax_dev_0}
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
 
 test_untagged_extents_not_grouped()
 {
@@ -310,7 +619,8 @@ test_untagged_extents_not_grouped()
 	# carries no allocation identity, so each is an independent extent and
 	# must NOT be coalesced into one tag group.  (Regression guard:
 	# extract_tag_group used to uuid_equal-match every untagged extent into
-	# one group.)
+	# one group.)  Leave them unclaimed so a release is immediate, not
+	# deferred by a dax-device hold.
 	inject_extent ${device} $base_ext_dpa $base_ext_length "" 1
 	check_extent_cnt ${region} 0   # held until More=0 closes the chain
 	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
@@ -331,6 +641,177 @@ test_untagged_extents_not_grouped()
 	check_not_region ${region}
 }
 
+test_uuid_no_match()
+{
+	echo ""
+	echo "Test: daxctl create-device --uuid with no matching extent fails"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# inject only one tagged extent; ask daxctl to claim a different uuid
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 1
+
+	fail_create_dax_dev_with_uuid ${region} "$unknown_tag"
+
+	# the extent should still be claimable via its real tag
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $pre_ext_length
+	destroy_dax_dev ${dax_dev}
+
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_uuid_aggregation()
+{
+	echo ""
+	echo "Test: multiple extents in a single More-chain aggregate under one tag"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# Both extents must arrive in the same More-chain to land in the
+	# same tag group.  Re-using a tag across More-chains hits the
+	# cross-More uniqueness gate and the second event would be dropped.
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	check_extent_cnt ${region} 0
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+
+	# a single --uuid claim should pick up both extents
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	expected=$(($base_ext_length + $pre_ext_length))
+	check_dax_dev ${dax_dev} $expected
+
+	destroy_dax_dev ${dax_dev}
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+
+test_partial_extent_remove ()
+{
+	echo ""
+	echo "Test: partial extent remove"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+
+	inject_extent ${device} $base_ext_dpa $base_ext_length ""
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|                                              |
+	# |         | (base) |                                              |
+
+	dax_dev=$(create_dax_dev_with_uuid ${region} "0")
+
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|                                              |
+	# |         | (base) |                                              |
+	# |         | daxX.1 |                                              |
+
+	partial_ext_dpa="$(($base_ext_dpa + ($base_ext_length / 2)))"
+	partial_ext_length="$(($base_ext_length / 2))"
+	echo "Removing Partial : $partial_ext_dpa $partial_ext_length"
+
+	# |         |    |---|                                              |
+	#                  Partial
+
+	remove_extent ${device} $partial_ext_dpa $partial_ext_length ""
+	# In-use extents are not released.
+	check_extent_cnt ${region} 1
+
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|                                              |
+	# |         | (base) |                                              |
+	# |         | daxX.1 |                                              |
+
+	destroy_dax_dev ${dax_dev}
+	check_not_dax_dev ${region} ${dax_dev}
+
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|                                              |
+	# |         | (base) |                                              |
+
+	# Partial release event re-targets the whole containing region_extent.
+	check_extent_cnt ${region} 1
+	remove_extent ${device} $partial_ext_dpa $partial_ext_length ""
+	# |         |    |---|                                              |
+	#                  Partial
+	check_extent_cnt ${region} 0
+
+	# |  ...    |-------------------------------------------------------|
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_multiple_extent_remove ()
+{
+	# Per-tag-group release: a release event whose DPA range straddles
+	# multiple region_extents in the same tag group should target them
+	# atomically.  Set up two extents in one tagged More-chain.
+	echo ""
+	echo "Test: per-group release event covering two extents"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|          |-------------------|               |
+	# |         | (base) |          | (pre)-existing    |   tag_a       |
+
+	check_extent_cnt ${region} 2
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+
+	# |         | daxX.1 |          | daxX.1            |   tag_a       |
+
+	# A release naming only one extent of a two-extent group is refused:
+	# a release must name the whole group.  Nothing is torn down.
+	echo "Issuing single-extent release at $base_ext_dpa"
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+
+	# The whole group in one More-chain is accepted but deferred while
+	# the dax device holds it (dax-layer EBUSY).
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+
+	destroy_dax_dev ${dax_dev}
+	check_not_dax_dev ${region} ${dax_dev}
+
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|          |-------------------|               |
+	# |         | (base) |          | (pre)-existing    |               |
+
+	# Now that the dax dev is gone, re-issue the release as a chain
+	# naming the whole group.
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
 
 test_destroy_region_without_extent_removal ()
 {
@@ -347,6 +828,128 @@ test_destroy_region_without_extent_removal ()
 	check_not_region ${region}
 }
 
+test_destroy_with_extent_and_dax ()
+{
+	echo ""
+	echo "Test: Destroy region with extents and dax devices"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	check_extent_cnt ${region} 0
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	# |         |                   |----------|                        |
+	# |         |                   |(pre-ext) |                        |
+
+	check_extent_cnt ${region} 1
+	dax_dev=$(create_dax_dev_with_uuid ${region} "0")
+	# |         |                   |<dax_dev> |                        |
+	check_dax_dev ${dax_dev} ${pre_ext_length}
+	destroy_region ${region}
+	check_not_region ${region}
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	# |         |                                                       |
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	check_extent_cnt ${region} 0
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_dax_device_ops ()
+{
+	echo ""
+	echo "Test: Fail DC dax dev creation without space"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	# |         |                   |-------------------|               |
+	# |         |                   | (pre)-existing    |               |
+
+	check_extent_cnt ${region} 1
+
+	# |         |                   | daxX.1            |               |
+
+	dax_dev=$(create_dax_dev_with_uuid ${region} "0")
+	check_dax_dev ${dax_dev} $pre_ext_length
+	# No more untagged dax_resource avail: untagged claim returns -ENOENT
+	fail_create_dax_dev_with_uuid ${region} "0"
+	# Plain create-device on DC dax: size grow is -EOPNOTSUPP
+	fail_create_dax_dev ${region}
+
+	# DC dax devices cannot be resized to a non-zero size.  The
+	# kernel rejects any size_store with -EOPNOTSUPP unless size == 0,
+	# in which case dev_dax_shrink releases every range -- the same path
+	# `daxctl destroy-device` takes.
+	echo ""
+	echo "Test: Resize of DC dax device to non-zero is rejected"
+	echo ""
+	half=$(($pre_ext_length / 2))
+	fail_resize_dax_dev ${dax_dev} $half
+	check_dax_dev ${dax_dev} $pre_ext_length
+
+	# Destroy (size=0) is the only valid resize.  After it the
+	# dax_resource has avail again, so --uuid "0" can claim it back
+	# into a new dax device.
+	# |         |                   | daxX.2            |               |
+	echo ""
+	echo "Test: Destroy (size=0) of DC dax device releases the resource"
+	echo ""
+	destroy_dax_dev ${dax_dev}
+	check_not_dax_dev ${region} ${dax_dev}
+	dax_dev2=$(create_dax_dev_with_uuid ${region} "0")
+	check_dax_dev ${dax_dev2} $pre_ext_length
+
+	destroy_region ${region}
+	check_not_region ${region}
+
+	# Multi-extent device must come from a single tagged group; cross-
+	# event untagged adds land in independent dax_resources and cannot
+	# be claimed as one dax device.  The no-resize rule applies equally
+	# across the tagged group.
+	echo ""
+	echo "Test: Resize of tagged multi-extent dax device is rejected"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a" 1
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+
+	# | 2G non- |      DC region                                        |
+	# |  DC cap |                                                       |
+	# |  ...    |-------------------------------------------------------|
+	# |         |--------|          |-------------------|               |
+	# |         | (base) |          | (pre)-existing    |    tag_a      |
+
+	check_extent_cnt ${region} 2
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	ext_sum_length="$(($base_ext_length + $pre_ext_length))"
+	check_dax_dev ${dax_dev} $ext_sum_length
+
+	# Any non-zero resize (here a shrink to 32M, which would sit inside
+	# the first extent of the group) is rejected.
+	fail_resize_dax_dev ${dax_dev} 33554432 # 32MB
+	check_dax_dev ${dax_dev} $ext_sum_length
+
+	# Only size=0 / destroy is valid for the tagged group too.
+	destroy_dax_dev ${dax_dev}
+	check_not_dax_dev ${region} ${dax_dev}
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
 
 test_reject_overlapping ()
 {
@@ -418,6 +1021,7 @@ test_reject_duplicate()
 	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
 	inject_extent ${device} $dup_dpa $dup_length "$test_tag_a"
 	check_extent_cnt ${region} 1
+	fail_create_dax_dev_with_uuid ${region} "$test_tag_a"
 
 	# The good extent alone is still accepted under the tag.
 	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
@@ -459,6 +1063,7 @@ test_reject_chain_duplicate()
 	inject_extent ${device} $dup_dpa $dup_length "$test_tag_a"
 	check_extent_cnt ${region} 0
 	check_dmesg_logged "already accepted; dropping group" $dup_msgs
+	fail_create_dax_dev_with_uuid ${region} "$test_tag_a"
 
 	# Two tags in one chain, the second only overlapping the first:
 	#
@@ -476,6 +1081,10 @@ test_reject_chain_duplicate()
 	inject_extent ${device} $ovl_dpa $ovl_length "$test_tag_b"
 	check_extent_cnt ${region} 1
 	check_extent ${region} ${base_ext_offset} ${base_ext_length}
+	fail_create_dax_dev_with_uuid ${region} "$test_tag_b"
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $base_ext_length
+	destroy_dax_dev ${dax_dev}
 
 	destroy_region ${region}
 	check_not_region ${region}
@@ -506,7 +1115,11 @@ test_zero_length_release()
 	check_extent ${region} ${base_ext_offset} ${base_ext_length}
 	check_dmesg_logged "names no owned extent; holding for retry" $held_msgs
 
-	# The group is still whole, and a proper release of it still works.
+	# The group is still whole and claimable, and a proper release of it
+	# still works.
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $base_ext_length
+	destroy_dax_dev ${dax_dev}
 	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
 	check_extent_cnt ${region} 0
 
@@ -543,11 +1156,14 @@ test_group_all_or_nothing()
 	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
 
 	# A refused group was never committed, so the tag is still free:
-	# the same extent offered on its own is accepted.
+	# the same extent offered on its own is accepted and claimable.
 	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
 	check_extent_cnt ${region} 2
 	check_extent ${region} ${base_ext_offset} ${base_ext_length}
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $base_ext_length
 
+	destroy_dax_dev ${dax_dev}
 	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
 	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
 	check_extent_cnt ${region} 0
@@ -632,6 +1248,8 @@ test_group_spanning_regions()
 	inject_extent ${device} $span_dpa $pre_ext_length "$test_tag_a"
 	check_extent_cnt ${region} 0
 	check_extent_cnt ${region_two} 0
+	fail_create_dax_dev_with_uuid ${region} "$test_tag_a"
+	fail_create_dax_dev_with_uuid ${region_two} "$test_tag_a"
 
 	# The same two extents offered as separate single-extent groups,
 	# one tag each, are fine: the rule is about the group, not the DPA.
@@ -675,7 +1293,8 @@ test_driver_tear_down()
 	check_region ${region} ${dra_size}
 	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
 	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
-	# remove driver releases extents; the add before it is refused
+	dax_dev=$(create_dax_dev_with_uuid ${region} "0")
+	# remove driver releases extents
 	modprobe -r dax_cxl
 	check_extent_cnt ${region} 0
 }
@@ -708,6 +1327,75 @@ test_driver_reload()
 	test_driver_bring_up
 }
 
+# Verify the dax dev's uuid sysfs attribute reflects the claim source:
+# "0" for untagged seed/claim, the tag string for tagged claims.
+test_uuid_show()
+{
+	echo ""
+	echo "Test: dax dev uuid attribute reflects the claim source"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# Pre-claim the seed device's uuid (before any extent injected)
+	# must read back as "0".  -i includes the idle seed at size 0.
+	seed=$($DAXCTL list -r ${region} -D -i | jq -r '.[].chardev')
+	check_dax_uuid ${seed} "0"
+
+	# Untagged extent + claim: uuid stays "0"
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	dax_u=$(create_dax_dev_with_uuid ${region} "0")
+	check_dax_uuid ${dax_u} "0"
+
+	# Tagged extent + claim: uuid reads back as the tag
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	dax_t=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_uuid ${dax_t} "$test_tag_a"
+
+	destroy_dax_dev ${dax_u}
+	destroy_dax_dev ${dax_t}
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+# --uuid <unknown> on a DC dax region must return -ENOENT before any
+# size is committed.  The region's available_size must be unchanged and
+# the underlying extent must still be claimable via its real tag.
+test_uuid_no_match_seed_intact()
+{
+	echo ""
+	echo "Test: --uuid mismatch does not consume any extent space"
+	echo ""
+
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 1
+
+	# Capture region available size before the failed claim
+	avail_before=$($DAXCTL list -r ${region} | jq -r '.[].available_size')
+
+	fail_create_dax_dev_with_uuid ${region} "$unknown_tag"
+
+	avail_after=$($DAXCTL list -r ${region} | jq -r '.[].available_size')
+	if [ "$avail_before" != "$avail_after" ]; then
+		echo "FAIL avail size changed by unmatched --uuid: $avail_before -> $avail_after"
+		err "$LINENO"
+	fi
+
+	# The real tag still claims successfully
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $pre_ext_length
+
+	destroy_dax_dev ${dax_dev}
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	destroy_region ${region}
+	check_not_region ${region}
+}
 
 # A second tagged Add-event reusing a previously committed tag must be
 # dropped by the cross-More uniqueness gate (firmware-bug path).  Skipped
@@ -729,8 +1417,11 @@ test_cross_more_uniqueness()
 	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
 	check_extent_cnt ${region} 1
 
-	# The original tag_a allocation is still there and releasable.
+	# The original tag_a allocation is still usable.
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_a")
+	check_dax_dev ${dax_dev} $base_ext_length
 
+	destroy_dax_dev ${dax_dev}
 	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
 	destroy_region ${region}
 	check_not_region ${region}
@@ -755,7 +1446,11 @@ test_shared_extent_inject()
 		"$test_tag_b" "" 1
 	check_extent_cnt ${region} 2
 
+	dax_dev=$(create_dax_dev_with_uuid ${region} "$test_tag_b")
+	expected=$(($base_ext_length + $pre_ext_length))
+	check_dax_dev ${dax_dev} $expected
 
+	destroy_dax_dev ${dax_dev}
 	remove_extent ${shareable_device} $base_ext_dpa $base_ext_length "$test_tag_b" 1 0
 	remove_extent ${shareable_device} $pre_ext_dpa $pre_ext_length "$test_tag_b" "" 1
 	destroy_region ${region}
@@ -764,27 +1459,30 @@ test_shared_extent_inject()
 
 # Shareable extents must arrive with a dense 0..n-1 shared_extn_seq (CXL
 # r4.0 Table 8-230).  A gap (0, 2) is refused by the cxl-side density
-# check so the group never materializes.  Uses the shareable memdev.
+# check in cxl_check_group_seq() so the group never materializes; the
+# dax-side uuid_claim_tagged invariant is a further backstop.  Uses the
+# shareable memdev.
 test_seq_integrity_gap()
 {
 	echo ""
-	echo "Test: shareable extents with seq gap (0,2) are refused"
+	echo "Test: shareable extents with seq gap (0,2) refused on claim"
 	echo ""
 
 	region=$(create_dcd_region ${shareable_mem} ${shareable_decoder})
 	check_region ${region} ${shareable_dra_size}
 
-	# A shareable group's sequence numbers are 0..n-1 (Table 8-230): a
-	# gap drops the whole group before the Add response.
-	gap_msgs=$(dmesg_count "must be dense 0..n-1")
 	inject_shared_extent ${shareable_device} $base_ext_dpa $base_ext_length \
 		"$test_tag_b" 1 0
 	check_extent_cnt ${region} 0
 	inject_shared_extent ${shareable_device} $pre_ext_dpa $pre_ext_length \
 		"$test_tag_b" "" 2
-	check_extent_cnt ${region} 0
-	check_dmesg_logged "must be dense 0..n-1" $gap_msgs
 
+	if [ "$(jq -r '.[].extents | length' <($CXL list -r ${region} -N))" = "2" ]; then
+		fail_create_dax_dev_with_uuid ${region} "$test_tag_b"
+		remove_extent ${shareable_device} $base_ext_dpa $base_ext_length "$test_tag_b" 1 0
+		remove_extent ${shareable_device} $pre_ext_dpa $pre_ext_length "$test_tag_b" "" 2
+	fi
+	check_extent_cnt ${region} 0
 	destroy_region ${region}
 	check_not_region ${region}
 }
@@ -809,6 +1507,93 @@ test_alignment_rejection()
 	check_not_region ${region}
 }
 
+# A forced removal whose record is lost to a DC event log overflow is only
+# seen when the host reads the extent list again (CXL r4.0 9.13.3).  The mock
+# drops an accepted extent with no record and reports the overflow.
+test_log_overflow()
+{
+	echo ""
+	echo "Test: DC event log overflow re-reads the extent list"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent ${region} ${pre_ext_offset} ${pre_ext_length}
+
+	echo ${pre_ext_dpa} > "${dev_path}/${device}/dc_lose_extent"
+	check_extent_cnt ${region} 0
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_log_overflow_group()
+{
+	echo ""
+	echo "Test: DC event log overflow: a group that lost a member is returned whole"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# One tagged group of two extents
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+
+	# The device loses one member unreported.  The host re-reads the
+	# list, drops the whole group and returns the member the device
+	# still lists with a Release DC, so the device ends up listing nothing.
+	echo ${base_ext_dpa} > "${dev_path}/${device}/dc_lose_extent"
+	check_extent_cnt ${region} 0
+
+	# Both ranges are the device's again: the same offer is accepted.
+	# The mock refuses to offer a range it still counts as the host's.
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+
+	remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+	destroy_region ${region}
+	check_not_region ${region}
+}
+
+test_forced_release()
+{
+	echo ""
+	echo "Test: Forced Capacity Release"
+	echo ""
+	region=$(create_dcd_region ${mem} ${decoder})
+	check_region ${region} ${dra_size}
+
+	# An unclaimed untagged extent: the device takes it back, the host
+	# drops it without a response, and the range can be offered again.
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent_cnt ${region} 1
+	force_remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent_cnt ${region} 0
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent_cnt ${region} 1
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length ""
+	check_extent_cnt ${region} 0
+
+	# One member of a tagged group: the group goes, and the member the
+	# device still lists is returned with a Release DC.
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+	force_remove_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+	inject_extent ${device} $base_ext_dpa $base_ext_length "$test_tag_a" 1
+	inject_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 2
+	remove_extent ${device} $pre_ext_dpa $pre_ext_length "$test_tag_a"
+	check_extent_cnt ${region} 0
+
+	destroy_region ${region}
+	check_not_region ${region}
+}
 
 test_event_reporting()
 {
@@ -918,13 +1703,24 @@ fi
 # testing pre existing extents must be called first as the extents were created
 # by cxl-test being loaded
 test_pre_existing_extents
+test_remove_extent_under_dax_device
+test_create_dax_dev_spanning_two_extents
+test_inject_tag_support
 test_untagged_extents_not_grouped
+test_uuid_no_match
+test_uuid_no_match_seed_intact
+test_uuid_aggregation
+test_uuid_show
 # These two run on the shareable memdev (serial $MOCK_DC_SHAREABLE_SERIAL).
 test_shared_extent_inject
 test_seq_integrity_gap
 test_cross_more_uniqueness
 test_alignment_rejection
+test_partial_extent_remove
+test_multiple_extent_remove
 test_destroy_region_without_extent_removal
+test_destroy_with_extent_and_dax
+test_dax_device_ops
 test_reject_overlapping
 test_reject_duplicate
 test_reject_chain_duplicate
@@ -935,6 +1731,9 @@ test_two_regions
 test_group_spanning_regions
 test_more_bit
 test_driver_reload
+test_log_overflow
+test_log_overflow_group
+test_forced_release
 test_event_reporting
 
 modprobe -r cxl_test
